@@ -6,7 +6,7 @@ import * as pageDetect from 'github-url-detection';
 import {$, $optional} from 'select-dom';
 
 import features from '../feature-manager.js';
-import api from '../github-helpers/api.js';
+import api, {RefinedGitHubApiError} from '../github-helpers/api.js';
 import {
 	getConversationNumber,
 	getLoggedInUser,
@@ -38,15 +38,41 @@ async function quickApprove(event: DelegateEvent<MouseEvent>): Promise<void> {
 		return;
 	}
 
-	const call = api.v3uncached(`pulls/${getConversationNumber()!}/reviews`, {
-		method: 'POST',
-		body: {event: 'APPROVE', body: approval},
-	});
+	// The API rejects the approval with "user can only have one pending review per pull request".
+	// The error is transformed before `showToast` displays it so the user sees the short hint
+	// instead of the raw API error.
+	let pendingReviewDetected = false;
+	const approve = async (): Promise<void> => {
+		try {
+			await api.v3uncached(`pulls/${getConversationNumber()!}/reviews`, {
+				method: 'POST',
+				body: {event: 'APPROVE', body: approval},
+			});
+		} catch (error) {
+			if (error instanceof RefinedGitHubApiError && /pending review/i.test(error.message)) {
+				pendingReviewDetected = true;
+				throw new Error('Pending review detected, redirecting to review manually…', {cause: error});
+			}
 
-	await showToast(call, {
-		message: 'Approving…',
-		doneMessage: `${randomArrayItem(emojis)} Approved`,
-	});
+			throw error;
+		}
+	};
+
+	try {
+		await showToast(approve, {
+			message: 'Approving…',
+			doneMessage: `${randomArrayItem(emojis)} Approved`,
+		});
+	} catch (error) {
+		if (!pendingReviewDetected) {
+			// Let unrelated failures (e.g. expired token) reach the global error reporter
+			throw error;
+		}
+
+		// The "Review now" button is appended right before the approve button, so it's present here
+		$('.rgh-quick-review').click();
+		return;
+	}
 
 	// Update timeline and scroll to bottom so the new review appears in view
 	scrollIntoViewIfNeeded($('#partial-timeline'));
